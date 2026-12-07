@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { actionWeight, blendPose, damp, getClip, NEUTRAL_POSE, POSE_KEYS, sampleClip, turnTowards, type PlayerAction, type Pose } from './animation'
 import { ITEMS, INVENTORY_SIZE } from './data'
 import type { ItemId, Slot, Stats } from './types'
 import { clamp, pick } from './utils'
@@ -78,6 +79,7 @@ const GEO = {
   toolHandle: new THREE.CylinderGeometry(0.035, 0.04, 0.8, 6),
   axeHead: new THREE.BoxGeometry(0.34, 0.22, 0.07),
   pickHead: new THREE.BoxGeometry(0.52, 0.09, 0.09),
+  shovelBlade: new THREE.BoxGeometry(0.3, 0.34, 0.06),
   torchTip: new THREE.ConeGeometry(0.1, 0.28, 6),
 }
 
@@ -535,17 +537,33 @@ export class Drop {
   }
 }
 
+const POSE_RATES: Record<keyof Pose, number> = {
+  rightArmX: 30,
+  rightArmZ: 18,
+  leftArmX: 30,
+  leftArmZ: 18,
+  torsoX: 14,
+  torsoY: 14,
+  headX: 12,
+  headY: 12,
+  rootY: 16,
+}
+
 export class Player {
   readonly group = new THREE.Group()
   readonly stats: Stats = { health: 100, hunger: 100, sanity: 100 }
   readonly inventory: Slot[] = Array.from({ length: INVENTORY_SIZE }, () => ({ item: null, count: 0 }))
   selected = 0
   speed = 4.8
-  action: 'none' | 'chop' | 'mine' | 'attack' = 'none'
+  action: PlayerAction = 'none'
   actionTimer = 0
   hurtFlash = 0
   torchEquipped = false
+  private actionDuration = 0
   private walkPhase = 0
+  private idlePhase = 0
+  private legSwing = 0
+  private pose: Pose = { ...NEUTRAL_POSE }
   private body!: THREE.Group
   private head!: THREE.Group
   private leftArm!: THREE.Group
@@ -554,6 +572,7 @@ export class Player {
   private rightLeg!: THREE.Group
   private axeTool!: THREE.Group
   private pickTool!: THREE.Group
+  private shovelTool!: THREE.Group
   private torchTool!: THREE.Group
   private torchLight!: THREE.PointLight
 
@@ -595,8 +614,9 @@ export class Player {
 
     this.axeTool = this.makeAxe()
     this.pickTool = this.makePickaxe()
+    this.shovelTool = this.makeShovel()
     this.torchTool = this.makeTorch()
-    this.rightArm.add(this.axeTool, this.pickTool, this.torchTool)
+    this.rightArm.add(this.axeTool, this.pickTool, this.shovelTool, this.torchTool)
     this.torchLight = new THREE.PointLight(0xffb45c, 0, 9, 1.6)
     this.torchLight.position.set(0.5, 1.5, 0)
     this.group.add(this.torchLight)
@@ -646,10 +666,10 @@ export class Player {
     const tool = new THREE.Group()
     tool.position.set(0, -0.62, 0)
     tool.scale.setScalar(0.8)
-    tool.rotation.z = -0.18
-    tool.add(mesh(GEO.toolHandle, MAT.wood, 0, -0.28, 0))
-    const head = mesh(GEO.axeHead, MAT.metal, 0.12, 0.08, 0)
-    head.rotation.z = -0.25
+    tool.rotation.z = -0.06
+    tool.add(mesh(GEO.toolHandle, MAT.wood, 0, -0.4, 0))
+    const head = mesh(GEO.axeHead, MAT.metal, 0, -0.82, -0.06)
+    head.rotation.z = -0.08
     tool.add(head)
     tool.visible = false
     return tool
@@ -668,6 +688,17 @@ export class Player {
     return tool
   }
 
+  private makeShovel(): THREE.Group {
+    const tool = new THREE.Group()
+    tool.position.set(0, -0.62, 0)
+    tool.scale.setScalar(0.8)
+    tool.rotation.z = -0.14
+    tool.add(mesh(GEO.toolHandle, MAT.wood, 0, -0.28, 0))
+    tool.add(mesh(GEO.shovelBlade, MAT.metal, 0, 0.16, -0.02))
+    tool.visible = false
+    return tool
+  }
+
   private makeTorch(): THREE.Group {
     const tool = new THREE.Group()
     tool.position.set(0, -0.62, 0)
@@ -680,11 +711,11 @@ export class Player {
   }
 
   private updateEquipment(): void {
-    const item = this.selectedItem
-    const tool = this.equippedTool
-    this.axeTool.visible = tool === 'axe'
-    this.pickTool.visible = tool === 'pickaxe'
-    const torchVisible = (!tool && this.torchEquipped) || item === 'torch'
+    const held = this.heldTool
+    this.axeTool.visible = held === 'axe'
+    this.pickTool.visible = held === 'pickaxe'
+    this.shovelTool.visible = held === 'shovel'
+    const torchVisible = held === 'torch'
     this.torchTool.visible = torchVisible
     this.torchLight.intensity = torchVisible ? 1.6 : 0
   }
@@ -696,6 +727,13 @@ export class Player {
   get equippedTool(): 'axe' | 'pickaxe' | 'shovel' | null {
     const item = this.selectedItem
     return item ? ITEMS[item].tool ?? null : null
+  }
+
+  get heldTool(): 'axe' | 'pickaxe' | 'shovel' | 'torch' {
+    const tool = this.equippedTool
+    if (tool) return tool
+    if (this.selectedItem === 'torch' || this.torchEquipped) return 'torch'
+    return 'axe'
   }
 
   hasTorch(): boolean {
@@ -810,42 +848,81 @@ export class Player {
     }
   }
 
-  playAction(action: Player['action'], duration = 0.32): void {
+  playAction(action: PlayerAction, duration?: number): void {
+    if (action === 'none') {
+      this.action = 'none'
+      this.actionTimer = 0
+      this.actionDuration = 0
+      return
+    }
+    const clip = getClip(action)
     this.action = action
-    this.actionTimer = duration
+    this.actionDuration = duration ?? clip.duration
+    this.actionTimer = this.actionDuration
+  }
+
+  faceTarget(x: number, z: number, dt: number, immediate = false): void {
+    const dx = x - this.group.position.x
+    const dz = z - this.group.position.z
+    if (Math.hypot(dx, dz) < 0.001) return
+    this.faceDirection(dx, dz, dt, immediate)
+  }
+
+  faceDirection(dx: number, dz: number, dt: number, immediate = false): void {
+    const targetYaw = Math.atan2(-dx, -dz)
+    this.group.rotation.y = immediate ? targetYaw : turnTowards(this.group.rotation.y, targetYaw, 14, dt)
   }
 
   update(dt: number, moving: boolean): void {
     this.actionTimer = Math.max(0, this.actionTimer - dt)
     if (this.actionTimer === 0) this.action = 'none'
     this.hurtFlash = Math.max(0, this.hurtFlash - dt)
+    this.idlePhase += dt
 
     if (moving) this.walkPhase += dt * 10
-    else this.walkPhase *= 0.85
+    else this.walkPhase *= Math.exp(-dt * 7)
 
-    const swing = moving ? Math.sin(this.walkPhase) * 0.55 : 0
-    this.leftLeg.rotation.x = swing
-    this.rightLeg.rotation.x = -swing
-    this.body.position.y = Math.abs(Math.sin(this.walkPhase)) * 0.035
-    this.head.rotation.z = Math.sin(this.walkPhase * 0.5) * 0.035
-    this.head.rotation.x = Math.sin(this.walkPhase * 0.35) * 0.02
+    const progress =
+      this.action === 'none' || this.actionDuration <= 0 ? 0 : clamp(1 - this.actionTimer / this.actionDuration, 0, 1)
+    const weight = this.action === 'none' ? 0 : actionWeight(progress)
+    const gait = Math.sin(this.walkPhase)
+    const stride = (moving ? gait * 0.55 : 0) * (1 - weight)
+    const idleSway = Math.sin(this.idlePhase * 1.6)
 
-    if (this.action !== 'none') {
-      const progress = 1 - this.actionTimer / 0.32
-      const strike = Math.sin(clamp(progress, 0, 1) * Math.PI)
-      this.rightArm.rotation.x = -strike * 1.8
-      this.leftArm.rotation.x = -strike * 0.35
-    } else {
-      const idle = Math.sin(this.walkPhase * 0.5) * 0.05
-      this.rightArm.rotation.x = idle - swing * 0.5
-      this.leftArm.rotation.x = idle + swing * 0.5
+    const locomotion: Pose = {
+      rightArmX: (moving ? gait * 0.34 : 0) + idleSway * 0.035,
+      rightArmZ: -0.08,
+      leftArmX: (moving ? -gait * 0.34 : 0) + idleSway * 0.035,
+      leftArmZ: 0.08,
+      torsoX: moving ? 0.04 : Math.sin(this.idlePhase * 0.9) * 0.012,
+      torsoY: moving ? -gait * 0.09 : idleSway * 0.018,
+      headX: moving ? -0.05 : Math.sin(this.idlePhase * 1.1) * 0.025,
+      headY: idleSway * 0.03,
+      rootY: moving ? Math.abs(gait) * 0.038 : Math.sin(this.idlePhase * 1.8) * 0.006,
     }
+    const actionPose = this.action === 'none' ? NEUTRAL_POSE : sampleClip(this.action, progress)
+    const target = blendPose(locomotion, actionPose, weight)
+    for (const key of POSE_KEYS) {
+      if (key !== 'rightArmX' && key !== 'rightArmZ') target[key] = locomotion[key]
+      this.pose[key] = damp(this.pose[key], target[key], POSE_RATES[key], dt)
+    }
+
+    this.legSwing = damp(this.legSwing, stride, 18, dt)
+    this.leftLeg.rotation.x = this.legSwing
+    this.rightLeg.rotation.x = -this.legSwing
+    this.rightArm.rotation.x = this.pose.rightArmX
+    this.rightArm.rotation.z = this.pose.rightArmZ
+    this.leftArm.rotation.x = this.pose.leftArmX
+    this.leftArm.rotation.z = this.pose.leftArmZ
+    this.body.rotation.x = this.pose.torsoX
+    this.body.rotation.y = this.pose.torsoY
+    this.head.rotation.x = this.pose.headX
+    this.head.rotation.y = this.pose.headY
+    this.body.position.y = this.pose.rootY
     this.updateEquipment()
 
-    const materials = [MAT.coat, MAT.skin]
-    for (const m of materials) {
-      m.emissive.setHex(this.hurtFlash > 0 ? 0x8a1a1a : 0x000000)
-    }
+    const glow = clamp(this.hurtFlash / 0.35, 0, 1)
+    for (const m of [MAT.coat, MAT.skin]) m.emissive.setRGB(0.54 * glow, 0.08 * glow, 0.08 * glow)
   }
 }
 

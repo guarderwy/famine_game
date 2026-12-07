@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { getClip, type PlayerAction } from './animation'
 import { AudioManager } from './audio'
 import { DAYS_PER_SEASON, DAY_LENGTH, HOTBAR_SIZE, ITEMS, LIGHT_KEYFRAMES, PHASES, RECIPES, SAVE_KEY, SEASONS, WEATHERS, WORLD_SIZE } from './data'
 import { Enemy, Player, Resource, Structure, type StructureType } from './entities'
@@ -49,6 +50,7 @@ export class Game {
   private uiTimer = 0
   private saveTimer = 0
   private actionCd = 0
+  private pendingImpact: { left: number; run: () => void } | null = null
   private moveTarget: THREE.Vector3 | null = null
   private pending: PendingAction | null = null
   private placement: ItemId | null = null
@@ -151,6 +153,20 @@ export class Game {
     this.raf = requestAnimationFrame(this.loop)
   }
 
+  private scheduleImpact(action: Exclude<PlayerAction, 'none'>, run: () => void): void {
+    const clip = getClip(action)
+    this.pendingImpact = { left: clip.duration * clip.impactAt, run }
+  }
+
+  private updateImpact(dt: number): void {
+    if (!this.pendingImpact) return
+    this.pendingImpact.left -= dt
+    if (this.pendingImpact.left > 0) return
+    const run = this.pendingImpact.run
+    this.pendingImpact = null
+    run()
+  }
+
   private loop = (now: number): void => {
     if (this.disposed) return
     const dt = Math.min((now - this.lastTime) / 1000, 0.05)
@@ -194,6 +210,8 @@ export class Game {
 
   private update(dt: number): void {
     this.elapsed += dt
+    this.updateImpact(dt)
+    this.actionCd = Math.max(0, this.actionCd - dt)
     this.clock += dt / DAY_LENGTH
     while (this.clock >= 1) {
       this.clock -= 1
@@ -271,7 +289,6 @@ export class Game {
     this.updateSurvival(dt)
     this.updateParticles(dt)
 
-    this.actionCd = Math.max(0, this.actionCd - dt)
     this.saveTimer += dt
     if (this.saveTimer > 30 && this.alive) {
       this.saveTimer = 0
@@ -303,9 +320,11 @@ export class Game {
       ? null
       : this.world.findNearestResource(pos.x, pos.z, 2.6)
     if (enemy) {
+      this.player.faceTarget(enemy.group.position.x, enemy.group.position.z, 0, true)
       this.pending = { kind: 'attack', target: enemy }
       this.attack(enemy)
     } else if (resource) {
+      this.player.faceTarget(resource.group.position.x, resource.group.position.z, 0, true)
       const digging = this.player.equippedTool === 'shovel' && (resource.type === 'berry' || resource.type === 'grass')
       this.pending = digging ? { kind: 'dig', target: resource } : { kind: 'gather', target: resource }
       if (digging) this.dig(resource)
@@ -349,13 +368,13 @@ export class Game {
 
     const len = Math.hypot(dx, dz)
     let moved = false
-    if (len > 0) {
+    if (len > 0 && this.player.action === 'none') {
       this.sprinting = input.key('ShiftLeft') || input.key('ShiftRight')
       const speed = this.player.speed * (this.sprinting ? 1.45 : 1)
       const pos = this.player.group.position
       pos.x = clamp(pos.x + (dx / len) * speed * dt, -WORLD_SIZE * 0.47, WORLD_SIZE * 0.47)
       pos.z = clamp(pos.z + (dz / len) * speed * dt, -WORLD_SIZE * 0.47, WORLD_SIZE * 0.47)
-      this.player.group.rotation.y = Math.atan2(-dx, -dz)
+      this.player.faceDirection(dx, dz, dt)
       moved = true
     } else {
       this.sprinting = false
@@ -472,6 +491,7 @@ export class Game {
         if (d > 6) this.pending = null
         return
       }
+      this.player.faceTarget(r.group.position.x, r.group.position.z, dt)
       if (this.pending.kind === 'dig') this.dig(r)
       else this.gather(r)
     } else {
@@ -485,9 +505,9 @@ export class Game {
         if (d > 7) this.pending = null
         return
       }
+      this.player.faceTarget(e.group.position.x, e.group.position.z, dt)
       this.attack(e)
     }
-    void dt
   }
 
   private gather(resource: Resource): void {
@@ -495,45 +515,54 @@ export class Game {
     const tool = this.player.equippedTool
     const damage =
       resource.type === 'tree' ? (tool === 'axe' ? 2 : 1) : resource.type === 'rock' ? (tool === 'pickaxe' ? 3 : 1) : 1
-    this.player.playAction(resource.type === 'rock' ? 'mine' : 'chop')
-    this.audio.play(resource.type === 'rock' ? 'mine' : 'chop')
-    this.spawnBurst(
-      resource.group.position,
-      resource.type === 'rock' ? 0x9a9690 : resource.type === 'berry' ? 0x9b4f7d : 0x6c9c4a,
-      6,
-    )
-    const depleted = resource.hit(damage)
-    this.actionCd = 0.42
-    if (depleted) {
+    const action: Exclude<PlayerAction, 'none'> =
+      resource.type === 'rock' ? 'mine' : resource.type === 'tree' ? 'chop' : 'pluck'
+    this.player.playAction(action)
+    this.actionCd = getClip(action).duration + 0.04
+    this.scheduleImpact(action, () => {
+      if (!resource.alive || !this.world.resources.includes(resource)) return
+      this.audio.play(action === 'pluck' ? 'pickup' : action)
+      const color = resource.type === 'rock' ? 0x9a9690 : resource.type === 'berry' ? 0x9b4f7d : 0x6c9c4a
+      this.spawnBurst(resource.group.position, color, action === 'pluck' ? 4 : 6)
+      const depleted = resource.hit(damage)
+      if (!depleted) return
       for (const drop of resource.rollDrops(Math.random)) {
         this.world.spawnDrop(drop.item, drop.count, resource.group.position.x, resource.group.position.z)
       }
       this.world.removeResource(resource)
       if (this.pending?.kind === 'gather' && this.pending.target === resource) this.pending = null
-    }
+    })
   }
 
   private dig(resource: Resource): void {
     if (this.actionCd > 0) return
     const item = resource.type === 'berry' ? 'sapling' : 'grass_tuft'
-    this.player.playAction('mine')
-    this.audio.play('mine')
-    this.world.spawnDrop(item, 1, resource.group.position.x, resource.group.position.z)
-    this.world.removeResource(resource)
+    const action: Exclude<PlayerAction, 'none'> = 'dig'
+    this.player.playAction(action)
+    this.actionCd = getClip(action).duration + 0.04
     this.pending = null
-    this.actionCd = 0.45
-    this.toast(`挖到了${ITEMS[item].name}，可在制作栏种植。`, 'good')
+    this.scheduleImpact(action, () => {
+      if (!resource.alive || !this.world.resources.includes(resource)) return
+      this.audio.play('mine')
+      this.spawnBurst(resource.group.position, 0x7a5230, 5)
+      this.world.spawnDrop(item, 1, resource.group.position.x, resource.group.position.z)
+      this.world.removeResource(resource)
+      this.toast(`挖到了${ITEMS[item].name}，可在制作栏种植。`, 'good')
+    })
   }
 
   private attack(enemy: Enemy): void {
     if (this.actionCd > 0) return
     const damage = this.player.equippedTool === 'axe' ? 24 : 18
-    this.player.playAction('attack', 0.3)
-    this.audio.play('hit')
-    this.spawnBurst(enemy.group.position, 0xa8473f, 5)
-    const dead = enemy.hit(damage)
-    this.actionCd = 0.5
-    if (dead) {
+    const action: Exclude<PlayerAction, 'none'> = 'attack'
+    this.player.playAction(action)
+    this.actionCd = getClip(action).duration + 0.14
+    this.scheduleImpact(action, () => {
+      if (!enemy.alive || !this.world.enemies.includes(enemy)) return
+      this.audio.play('hit')
+      this.spawnBurst(enemy.group.position, 0xa8473f, 5)
+      const dead = enemy.hit(damage)
+      if (!dead) return
       for (const drop of enemy.rollDrops(Math.random)) {
         this.world.spawnDrop(drop.item, drop.count, enemy.group.position.x, enemy.group.position.z)
       }
@@ -541,7 +570,7 @@ export class Game {
       this.toast(`击败了${defeated}。`, 'good')
       this.world.removeEnemy(enemy)
       if (this.pending?.kind === 'attack' && this.pending.target === enemy) this.pending = null
-    }
+    })
   }
 
   private damagePlayer(amount: number, source: THREE.Vector3, kind: Enemy['kind'] = 'spider'): void {
