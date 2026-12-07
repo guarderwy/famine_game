@@ -537,6 +537,8 @@ export class Drop {
   }
 }
 
+const ARM_DOWN = new THREE.Vector3(0, -1, 0)
+
 const POSE_RATES: Record<keyof Pose, number> = {
   rightArmX: 30,
   rightArmZ: 18,
@@ -567,14 +569,30 @@ export class Player {
   private body!: THREE.Group
   private head!: THREE.Group
   private leftArm!: THREE.Group
+  private leftSleeve!: THREE.Mesh
+  private leftHand!: THREE.Mesh
   private rightArm!: THREE.Group
   private leftLeg!: THREE.Group
   private rightLeg!: THREE.Group
   private axeTool!: THREE.Group
+  private leftGripAnchor!: THREE.Object3D
   private pickTool!: THREE.Group
   private shovelTool!: THREE.Group
   private torchTool!: THREE.Group
   private torchLight!: THREE.PointLight
+  private gripBlend = 0
+  private readonly leftSleeveRest = {
+    position: new THREE.Vector3(),
+    quaternion: new THREE.Quaternion(),
+    scale: new THREE.Vector3(),
+  }
+  private readonly leftHandRest = new THREE.Vector3()
+  private readonly tmpWorld = new THREE.Vector3()
+  private readonly tmpLocal = new THREE.Vector3()
+  private readonly tmpMid = new THREE.Vector3()
+  private readonly tmpDir = new THREE.Vector3()
+  private readonly tmpScale = new THREE.Vector3()
+  private readonly tmpQuat = new THREE.Quaternion()
 
   constructor(x: number, z: number) {
     this.group.position.set(x, 0, z)
@@ -604,6 +622,12 @@ export class Player {
     }
 
     this.leftArm = this.makeArm(-1)
+    this.leftSleeve = this.leftArm.children[0] as THREE.Mesh
+    this.leftHand = this.leftArm.children[1] as THREE.Mesh
+    this.leftSleeveRest.position.copy(this.leftSleeve.position)
+    this.leftSleeveRest.quaternion.copy(this.leftSleeve.quaternion)
+    this.leftSleeveRest.scale.copy(this.leftSleeve.scale)
+    this.leftHandRest.copy(this.leftHand.position)
     this.rightArm = this.makeArm(1)
     this.body.add(this.leftArm, this.rightArm)
 
@@ -613,6 +637,9 @@ export class Player {
     this.buildHead()
 
     this.axeTool = this.makeAxe()
+    this.leftGripAnchor = new THREE.Object3D()
+    this.leftGripAnchor.position.set(0.04, -0.32, 0)
+    this.axeTool.add(this.leftGripAnchor)
     this.pickTool = this.makePickaxe()
     this.shovelTool = this.makeShovel()
     this.torchTool = this.makeTorch()
@@ -873,6 +900,30 @@ export class Player {
     this.group.rotation.y = immediate ? targetYaw : turnTowards(this.group.rotation.y, targetYaw, 14, dt)
   }
 
+  private updateLeftGrip(dt: number): void {
+    const wantsGrip = (this.action === 'chop' || this.action === 'attack') && this.heldTool === 'axe'
+    this.gripBlend = damp(this.gripBlend, wantsGrip ? 1 : 0, 20, dt)
+    if (this.gripBlend <= 0.001) {
+      this.leftSleeve.position.copy(this.leftSleeveRest.position)
+      this.leftSleeve.quaternion.copy(this.leftSleeveRest.quaternion)
+      this.leftSleeve.scale.copy(this.leftSleeveRest.scale)
+      this.leftHand.position.copy(this.leftHandRest)
+      return
+    }
+    this.leftGripAnchor.getWorldPosition(this.tmpWorld)
+    this.tmpLocal.copy(this.tmpWorld)
+    this.leftArm.worldToLocal(this.tmpLocal)
+    const length = this.tmpLocal.length()
+    this.tmpMid.copy(this.tmpLocal).multiplyScalar(0.5)
+    this.tmpDir.copy(this.tmpLocal).normalize()
+    this.tmpScale.set(1, length / 0.6, 1)
+    this.tmpQuat.setFromUnitVectors(ARM_DOWN, this.tmpDir)
+    this.leftSleeve.position.lerpVectors(this.leftSleeveRest.position, this.tmpMid, this.gripBlend)
+    this.leftSleeve.scale.lerpVectors(this.leftSleeveRest.scale, this.tmpScale, this.gripBlend)
+    this.leftSleeve.quaternion.slerpQuaternions(this.leftSleeveRest.quaternion, this.tmpQuat, this.gripBlend)
+    this.leftHand.position.lerpVectors(this.leftHandRest, this.tmpLocal, this.gripBlend)
+  }
+
   update(dt: number, moving: boolean): void {
     this.actionTimer = Math.max(0, this.actionTimer - dt)
     if (this.actionTimer === 0) this.action = 'none'
@@ -919,6 +970,8 @@ export class Player {
     this.head.rotation.x = this.pose.headX
     this.head.rotation.y = this.pose.headY
     this.body.position.y = this.pose.rootY
+    this.group.updateMatrixWorld(true)
+    this.updateLeftGrip(dt)
     this.updateEquipment()
 
     const glow = clamp(this.hurtFlash / 0.35, 0, 1)

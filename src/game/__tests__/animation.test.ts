@@ -1,3 +1,4 @@
+import * as THREE from 'three'
 import { describe, expect, it } from 'vitest'
 import { actionWeight, angleDelta, damp, getClip, sampleClip, turnTowards } from '../animation'
 import { Player } from '../entities'
@@ -124,6 +125,40 @@ describe('动作时间轴', () => {
     player.inventory[0] = { item: 'torch', count: 1 }
     player.selectSlot(0)
     expect(player.heldTool).toBe('torch')
+  })
+})
+
+describe('双手握斧', () => {
+  function gripDistance(player: Player): number {
+    const { group, leftHand, leftGripAnchor } = player as unknown as {
+      group: THREE.Group
+      leftHand: THREE.Mesh
+      leftGripAnchor: THREE.Object3D
+    }
+    group.updateMatrixWorld(true)
+    return leftHand.getWorldPosition(new THREE.Vector3()).distanceTo(leftGripAnchor.getWorldPosition(new THREE.Vector3()))
+  }
+
+  it('砍树和攻击时左手贴合斧柄，动作结束后回到单手姿态', () => {
+    for (const action of ['chop', 'attack'] as const) {
+      const player = new Player(0, 0)
+      const clip = getClip(action)
+      const dt = 1 / 120
+      player.playAction(action)
+      for (let step = 0; step < Math.round((clip.duration * 0.5) / dt); step += 1) player.update(dt, false)
+      expect(gripDistance(player)).toBeLessThan(0.05)
+      for (let step = 0; step < 80; step += 1) player.update(dt, false)
+      expect(gripDistance(player)).toBeGreaterThan(0.2)
+    }
+  })
+
+  it('挖矿、挖掘、采集时左手不握斧柄', () => {
+    for (const action of ['mine', 'dig', 'pluck'] as const) {
+      const player = new Player(0, 0)
+      player.playAction(action)
+      for (let step = 0; step < 40; step += 1) player.update(1 / 120, false)
+      expect(gripDistance(player)).toBeGreaterThan(0.2)
+    }
   })
 })
 
